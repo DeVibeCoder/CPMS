@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import {
   buildBinCard,
   hasVariance,
+  reportedStock,
   summariseBinCard,
 } from "../src/lib/binCard.ts";
 
@@ -204,13 +205,156 @@ test("reverting a final report and finalising it again gives the same card", () 
   assert.deepEqual(card([first, second, third]), before);
 });
 
-test("a report with no stock figure falls back to the sum, not to zero", () => {
+// A finalised report whose silo holds no usable stock figure at all.
+const withStock = (date, currentStock, production) => {
+  const r = report(date, 0, production);
+  if (currentStock === "absent") delete r.data.silo.currentStock;
+  else r.data.silo.currentStock = currentStock;
+  return r;
+};
+
+test("a report with no stock figure falls back to the sum", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    withStock("2026-07-02", "absent", 50),
+  ]);
+  assert.equal(rows[1].currentBalance, 850);
+  assert.equal(rows[1].variance, 0);
+});
+
+test("a null stock figure falls back to the sum", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    withStock("2026-07-02", null, 50),
+  ]);
+  assert.equal(rows[1].currentBalance, 850);
+  assert.equal(rows[1].variance, 0);
+});
+
+test("a non-numeric, infinite or negative stock figure falls back to the sum", () => {
+  for (const bad of ["abc", "850", NaN, Infinity, -5, {}]) {
+    const rows = card([
+      report("2026-07-01", 900, 100),
+      withStock("2026-07-02", bad, 50),
+    ]);
+    assert.equal(rows[1].currentBalance, 850, String(bad));
+    assert.equal(rows[1].variance, 0, String(bad));
+  }
+});
+
+console.log("\nAn empty silo");
+
+test("an explicit 0.00 MT closes the day at zero", () => {
   const rows = card([
     report("2026-07-01", 900, 100),
     report("2026-07-02", 0, 50),
   ]);
-  assert.equal(rows[1].currentBalance, 850);
+  assert.equal(rows[1].currentBalance, 0);
+});
+
+test("zero is measured against the expected balance as its variance", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    report("2026-07-02", 0, 50),
+  ]);
+  // 900 opening − 50 produced = 850 expected, so the empty silo is −850.
+  assert.equal(rows[1].variance, -850);
+  assert.equal(hasVariance(rows[1]), true);
+});
+
+test("a zero produced exactly by the movements has no variance", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    report("2026-07-02", 0, 900),
+  ]);
+  assert.equal(rows[1].currentBalance, 0);
   assert.equal(rows[1].variance, 0);
+});
+
+test("the next day opens on the zero close", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    report("2026-07-02", 0, 50),
+    report("2026-07-03", 0, 0),
+  ]);
+  assert.equal(rows[2].openingBalance, 0);
+  assert.equal(rows[2].variance, 0);
+});
+
+test("a shipment after an empty day refills from zero with no variance", () => {
+  const rows = card(
+    [
+      report("2026-07-01", 900, 100),
+      report("2026-07-02", 0, 50),
+      report("2026-07-03", 9800, 200),
+    ],
+    [shipment("2026-07-03", 10000)],
+  );
+  assert.equal(rows[2].openingBalance, 0);
+  assert.equal(rows[2].currentBalance, 9800);
+  assert.equal(rows[2].variance, 0);
+});
+
+test("a later positive stock after a zero shows its gap on that day only", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    report("2026-07-02", 0, 50),
+    report("2026-07-03", 700, 100),
+    report("2026-07-04", 650, 50),
+  ]);
+  assert.equal(rows[2].openingBalance, 0);
+  assert.equal(rows[2].variance, 800); // 700 − (0 − 100)
+  assert.equal(rows[3].variance, 0);
+});
+
+test("the books still close across a zero day", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    report("2026-07-02", 0, 50),
+    report("2026-07-03", 700, 100),
+  ]);
+  const s = summariseBinCard(rows, 1000, "2026-07-01");
+  const variances = rows.reduce((a, r) => a + r.variance, 0);
+  assert.equal(round2(1000 + s.totalShipments - s.totalProduction + variances), 700);
+});
+
+test("a draft at zero moves nothing", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    report("2026-07-02", 0, 50, { status: "draft" }),
+  ]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].currentBalance, 900);
+});
+
+test("the summary balance is zero when the latest close is zero", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    report("2026-07-02", 0, 50),
+  ]);
+  const s = summariseBinCard(rows, 1000, "2026-07-01");
+  assert.equal(s.currentBalance, 0);
+  assert.equal(s.asAt, "2026-07-02");
+});
+
+test("0.01 MT is a real balance, not zero", () => {
+  const rows = card([
+    report("2026-07-01", 900, 100),
+    report("2026-07-02", 0.01, 50),
+  ]);
+  assert.equal(rows[1].currentBalance, 0.01);
+  assert.equal(rows[1].variance, -849.99);
+});
+
+console.log("\nreportedStock");
+
+test("reportedStock accepts zero and positives, and nothing else", () => {
+  assert.equal(reportedStock(report("2026-07-01", 0, 0)), 0);
+  assert.equal(reportedStock(report("2026-07-01", 12.5, 0)), 12.5);
+  assert.equal(reportedStock(undefined), undefined);
+  for (const bad of ["absent", null, "12", NaN, -1]) {
+    assert.equal(reportedStock(withStock("2026-07-01", bad, 0)), undefined, String(bad));
+  }
 });
 
 test("records before the opening date are ignored", () => {

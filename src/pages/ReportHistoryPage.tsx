@@ -70,8 +70,16 @@ import {
   parseReportsCsv,
   reportsToCsv,
   templateCsv,
-  type ParsedRow,
+  type ParseResult,
 } from "@/lib/reportCsv";
+import { EMPTY_SILO_MESSAGE } from "@/lib/reportStatus";
+import {
+  planImport,
+  runImport,
+  type ImportOutcome,
+  type ImportPlan,
+} from "@/lib/importPlan";
+import { Checkbox } from "@/components/ui/checkbox";
 import { downloadText } from "@/lib/csv";
 import { formatNumber } from "@/lib/utils";
 import { toast } from "@/hooks/use-toast";
@@ -111,16 +119,7 @@ const TONES = {
 } as const;
 
 /** Outcome of a bulk import, shown in the results dialog. */
-interface ImportResult {
-  created: number;
-  updated: number;
-  skipped: number;
-  /** Shipment records written from the "Silo New Shipment MT" column. */
-  shipments: number;
-  errors: string[];
-  /** Set when the date order had to be inferred, e.g. after Excel rewrote it. */
-  dateFormat?: string;
-}
+type ImportResult = ImportOutcome;
 
 export default function ReportHistoryPage() {
   const navigate = useNavigate();
@@ -157,6 +156,13 @@ export default function ReportHistoryPage() {
   const [reverting, setReverting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
+  /** A parsed file and its plan, shown for review before anything is written. */
+  const [pendingImport, setPendingImport] = useState<{
+    parsed: ParseResult;
+    plan: ImportPlan;
+  } | null>(null);
+  /** The empty-silo tick box in the preview. Reset for every new file. */
+  const [emptySiloConfirmed, setEmptySiloConfirmed] = useState(false);
   const importCsvRef = useRef<HTMLInputElement>(null);
 
   usePageMeta("Report History", "Manage all daily cement stock reports.");
@@ -297,119 +303,99 @@ export default function ReportHistoryPage() {
   };
 
   /**
-   * Import a filled template.
+   * Import a filled template, in two steps: preview, then write.
    *
-   * Rows are matched to existing reports by date and updated in place rather
-   * than duplicated, so re-importing a corrected file fixes the same days
-   * instead of creating a second report for each. Every row is attempted even
-   * if some fail — a clerk loading years of history needs the full error list.
+   * Import only creates. A date that already has a report, draft or final, is
+   * skipped and left as it is, and so is a row that would add a shipment to a
+   * date that already has one (see `planImport`). The preview lists new,
+   * skipped and rejected rows before anything is written; a final row at 0.00
+   * MT also needs the empty-silo confirmation there. Cancelling writes nothing.
    *
-   * A non-zero "Silo New Shipment MT" also writes a shipment record for that
-   * date, because the bin card reads shipments from their own ledger now. It is
-   * an upsert keyed on date, so re-importing the same month corrects the
-   * shipments rather than adding to them.
+   * If the existing records cannot be read, there is no preview and no import:
+   * a failed read is never taken to mean "no existing records".
    */
   const onImportCsv = async (file?: File) => {
     if (!file || !user) return;
     setImporting(true);
     try {
-      const text = await file.text();
-      const { rows, errors, dateFormat } = parseReportsCsv(text);
-
-      if (rows.length === 0) {
-        setImportResult({
-          created: 0,
-          updated: 0,
-          skipped: 0,
-          shipments: 0,
-          errors,
-          dateFormat,
-        });
-        return;
-      }
-
-      const existing = new Map(
-        (await repo.listReports()).map((r) => [r.date, r]),
-      );
-
-      let created = 0;
-      let updated = 0;
-      let shipments = 0;
-      const failures = [...errors];
-
-      for (const row of rows as ParsedRow[]) {
-        try {
-          const match = existing.get(row.date);
-          if (match) {
-            await repo.updateReport(match.id, {
-              status: row.status,
-              data: row.data,
-              updatedByName: user.name,
-            });
-            updated++;
-          } else {
-            await repo.createReport({
-              date: row.date,
-              status: row.status,
-              data: row.data,
-              createdBy: user.id,
-              createdByName: user.name,
-              updatedByName: user.name,
-            });
-            created++;
-          }
-        } catch (e) {
-          failures.push(
-            `${row.date}: ${e instanceof Error ? e.message : "could not be saved"}`,
-          );
-          // The shipment belongs to a report that did not save — skip it rather
-          // than leaving a shipment with no report behind it.
-          continue;
-        }
-
-        const amountMt = row.data.silo.newShipment ?? 0;
-        if (amountMt <= 0) continue;
-        try {
-          await repo.saveShipment({
-            date: row.date,
-            amountMt,
-            note: "Imported",
-            createdBy: user.id,
-            createdByName: user.name,
-          });
-          shipments++;
-        } catch (e) {
-          // The report itself landed, so this is reported as its own problem
-          // rather than counting the whole row as failed.
-          failures.push(
-            `${row.date}: the report imported but its shipment did not — ${e instanceof Error ? e.message : "could not be saved"}`,
-          );
-        }
-      }
-
-      setImportResult({
-        created,
-        updated,
-        skipped: failures.length,
-        shipments,
-        errors: failures,
-        dateFormat,
+      const parsed = parseReportsCsv(await file.text());
+      const [reports, shipments] = await Promise.all([
+        repo.listReports(),
+        repo.listShipments(),
+      ]);
+      setEmptySiloConfirmed(false);
+      setPendingImport({
+        parsed,
+        plan: planImport(parsed, reports, shipments),
       });
-      await load();
     } catch (e) {
       setImportResult({
         created: 0,
-        updated: 0,
-        skipped: 0,
         shipments: 0,
+        skipped: [],
         errors: [
-          e instanceof Error ? e.message : "The file could not be read.",
+          `Nothing was imported. ${e instanceof Error ? e.message : "The file could not be read."}`,
         ],
       });
     } finally {
       setImporting(false);
       // Allow re-picking the same file after a correction.
       if (importCsvRef.current) importCsvRef.current.value = "";
+    }
+  };
+
+  const cancelImport = () => {
+    setPendingImport(null);
+    setEmptySiloConfirmed(false);
+    toast({ title: "Import cancelled", description: "Nothing was imported." });
+  };
+
+  /** Write the previewed import. Only reachable from the preview's button. */
+  const confirmImport = async () => {
+    if (!pendingImport || !user) return;
+    setImporting(true);
+
+    // The import and the list refresh are separate steps, so a failed refresh
+    // can never replace the result of an import that did write records.
+    let outcome: ImportResult;
+    try {
+      outcome = await runImport(
+        pendingImport.parsed,
+        repo,
+        user,
+        emptySiloConfirmed,
+      );
+    } catch (e) {
+      // runImport throws only before its first write (the re-read, or a
+      // missing empty-silo confirmation). Failures while writing are caught
+      // per row and returned in the outcome instead.
+      setPendingImport(null);
+      setImportResult({
+        created: 0,
+        shipments: 0,
+        skipped: [],
+        errors: [
+          `The import could not start, so nothing was imported. ${e instanceof Error ? e.message : ""}`.trim(),
+        ],
+      });
+      setImporting(false);
+      setEmptySiloConfirmed(false);
+      return;
+    }
+
+    setPendingImport(null);
+    setImportResult(outcome);
+    setImporting(false);
+    setEmptySiloConfirmed(false);
+
+    try {
+      await load();
+    } catch (e) {
+      toast({
+        variant: "destructive",
+        title: "The report list could not refresh",
+        description: `The import finished as shown. Reload the page to see the new reports.${e instanceof Error ? ` (${e.message})` : ""}`,
+      });
     }
   };
 
@@ -1033,6 +1019,109 @@ export default function ReportHistoryPage() {
         </SheetContent>
       </Sheet>
 
+      {/* Import preview — nothing is written until "Import" is pressed here.
+          Closing the dialog any other way cancels the import. */}
+      <Dialog
+        open={Boolean(pendingImport)}
+        onOpenChange={(o) => {
+          if (!o && pendingImport && !importing) cancelImport();
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Review import</DialogTitle>
+            <DialogDescription>
+              Import only adds reports for new dates. Existing reports and
+              shipments are never changed.
+            </DialogDescription>
+          </DialogHeader>
+
+          {pendingImport && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-3 gap-3">
+                {[
+                  { label: "New", value: pendingImport.plan.create.length },
+                  { label: "Skipped", value: pendingImport.plan.skipped.length },
+                  { label: "Rejected", value: pendingImport.plan.rejected.length },
+                ].map((s) => (
+                  <div
+                    key={s.label}
+                    className="rounded-lg border border-border bg-muted/30 p-3 text-center"
+                  >
+                    <div className="text-2xl font-bold tabular-nums">{s.value}</div>
+                    <div className="text-xs text-muted-foreground">{s.label}</div>
+                  </div>
+                ))}
+              </div>
+
+              {pendingImport.plan.create.length > 0 && (
+                <div>
+                  <p className="mb-1.5 text-sm font-semibold">Will be created</p>
+                  <div className="max-h-32 overflow-auto rounded-lg border border-border bg-muted/30 p-3 scrollbar-thin">
+                    <ul className="space-y-1 text-xs">
+                      {pendingImport.plan.create.map((r) => (
+                        <li key={r.date}>
+                          {format(parseISO(r.date), "dd MMM yyyy")} · {r.status}
+                          {(r.data.silo.newShipment ?? 0) > 0 &&
+                            ` · new shipment ${formatNumber(r.data.silo.newShipment ?? 0, { decimals: 2 })} MT`}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+
+              <ImportDetails
+                skipped={pendingImport.plan.skipped}
+                errors={pendingImport.plan.rejected}
+                dateFormat={pendingImport.plan.dateFormat}
+              />
+
+              {pendingImport.plan.emptySiloDates.length > 0 && (
+                <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3">
+                  <p className="text-sm font-semibold text-destructive">
+                    {EMPTY_SILO_MESSAGE}
+                  </p>
+                  <p className="mt-1 text-xs text-destructive">
+                    Final rows at 0.00 MT:{" "}
+                    {pendingImport.plan.emptySiloDates
+                      .map((d) => format(parseISO(d), "dd MMM yyyy"))
+                      .join(", ")}
+                  </p>
+                  <label className="mt-2.5 flex items-start gap-2 text-xs font-medium">
+                    <Checkbox
+                      checked={emptySiloConfirmed}
+                      onCheckedChange={(v) => setEmptySiloConfirmed(v === true)}
+                      className="mt-0.5"
+                    />
+                    I confirm the silo was physically empty on these dates.
+                  </label>
+                </div>
+              )}
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button variant="outline" onClick={cancelImport} disabled={importing}>
+              Cancel import
+            </Button>
+            <Button
+              onClick={confirmImport}
+              disabled={
+                importing ||
+                !pendingImport ||
+                pendingImport.plan.create.length === 0 ||
+                (pendingImport.plan.emptySiloDates.length > 0 && !emptySiloConfirmed)
+              }
+            >
+              {importing && <Loader2 className="h-4 w-4 animate-spin" />}
+              Import {pendingImport?.plan.create.length ?? 0} new report
+              {pendingImport?.plan.create.length === 1 ? "" : "s"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <ConfirmDialog
         open={Boolean(toRevert)}
         onOpenChange={(o) => !o && setToRevert(null)}
@@ -1057,7 +1146,8 @@ export default function ReportHistoryPage() {
           <DialogHeader>
             <DialogTitle>Import finished</DialogTitle>
             <DialogDescription>
-              Rows are matched to existing reports by date and updated in place.
+              Only new dates were added. Existing reports and shipments were
+              left unchanged.
             </DialogDescription>
           </DialogHeader>
 
@@ -1066,9 +1156,9 @@ export default function ReportHistoryPage() {
               <div className="grid grid-cols-4 gap-3">
                 {[
                   { label: "Created", value: importResult.created },
-                  { label: "Updated", value: importResult.updated },
                   { label: "Shipments", value: importResult.shipments },
-                  { label: "Skipped", value: importResult.skipped },
+                  { label: "Skipped", value: importResult.skipped.length },
+                  { label: "Not imported", value: importResult.errors.length },
                 ].map((s) => (
                   <div
                     key={s.label}
@@ -1084,40 +1174,11 @@ export default function ReportHistoryPage() {
                 ))}
               </div>
 
-              {/* A date order that had to be inferred is always shown. Reading
-                  7/1 as the wrong month would misfile a day's stock silently,
-                  so the guess is put in front of the user to check. */}
-              {importResult.dateFormat && (
-                <p className="rounded-lg border border-border bg-muted/30 p-2.5 text-xs text-muted-foreground">
-                  Dates in this file were read as{" "}
-                  <span className="font-semibold text-foreground">
-                    {importResult.dateFormat}
-                  </span>
-                  . Check a row or two — if that is wrong, re-save the file using
-                  YYYY-MM-DD and import again.
-                </p>
-              )}
-
-              {importResult.errors.length > 0 && (
-                <div>
-                  <p className="mb-1.5 text-sm font-semibold text-destructive">
-                    {importResult.errors.length} row
-                    {importResult.errors.length === 1 ? "" : "s"} could not be
-                    imported
-                  </p>
-                  <div className="max-h-56 overflow-auto rounded-lg border border-destructive/30 bg-destructive/5 p-3 scrollbar-thin">
-                    <ul className="space-y-1 text-xs text-destructive">
-                      {importResult.errors.map((err, i) => (
-                        <li key={i}>{err}</li>
-                      ))}
-                    </ul>
-                  </div>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    Fix those rows and import the file again — the rows that
-                    succeeded will simply be updated rather than duplicated.
-                  </p>
-                </div>
-              )}
+              <ImportDetails
+                skipped={importResult.skipped}
+                errors={importResult.errors}
+                dateFormat={importResult.dateFormat}
+              />
             </div>
           )}
 
@@ -1142,5 +1203,75 @@ export default function ReportHistoryPage() {
         onConfirm={doDelete}
       />
     </div>
+  );
+}
+
+/**
+ * Skipped dates (with why) and rejected rows, shared by the import preview and
+ * the results dialog so both explain the same rows the same way.
+ */
+function ImportDetails({
+  skipped,
+  errors,
+  dateFormat,
+}: {
+  skipped: { date: string; reason: string }[];
+  errors: string[];
+  dateFormat?: string;
+}) {
+  return (
+    <>
+      {/* A date order that had to be inferred is always shown. Reading 7/1 as
+          the wrong month would misfile a day's stock silently, so the guess is
+          put in front of the user to check. */}
+      {dateFormat && (
+        <p className="rounded-lg border border-border bg-muted/30 p-2.5 text-xs text-muted-foreground">
+          Dates in this file were read as{" "}
+          <span className="font-semibold text-foreground">{dateFormat}</span>.
+          Check a row or two — if that is wrong, re-save the file using
+          YYYY-MM-DD and import again.
+        </p>
+      )}
+
+      {skipped.length > 0 && (
+        <div>
+          <p className="mb-1.5 text-sm font-semibold">
+            {skipped.length} existing date{skipped.length === 1 ? "" : "s"}{" "}
+            skipped
+          </p>
+          <div className="max-h-40 overflow-auto rounded-lg border border-border bg-muted/30 p-3 scrollbar-thin">
+            <ul className="space-y-1.5 text-xs">
+              {skipped.map((s) => (
+                <li key={s.date}>
+                  <span className="font-semibold">
+                    {format(parseISO(s.date), "dd MMM yyyy")}:
+                  </span>{" "}
+                  <span className="text-muted-foreground">{s.reason}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {errors.length > 0 && (
+        <div>
+          <p className="mb-1.5 text-sm font-semibold text-destructive">
+            {errors.length} row{errors.length === 1 ? "" : "s"} rejected
+          </p>
+          <div className="max-h-40 overflow-auto rounded-lg border border-destructive/30 bg-destructive/5 p-3 scrollbar-thin">
+            <ul className="space-y-1 text-xs text-destructive">
+              {errors.map((err, i) => (
+                <li key={i}>{err}</li>
+              ))}
+            </ul>
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Fix those rows and import the file again. Dates already imported
+            will be skipped, not duplicated.
+          </p>
+        </div>
+      )}
+    </>
   );
 }

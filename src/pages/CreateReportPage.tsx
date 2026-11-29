@@ -25,7 +25,17 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { NumberField } from "@/components/report/NumberField";
 import { computeTotals, emptyReportData } from "@/lib/calculations";
-import { LOCKED_MESSAGE, isLocked } from "@/lib/reportStatus";
+import {
+  EMPTY_SILO_MESSAGE,
+  EMPTY_SILO_TITLE,
+  LOCKED_MESSAGE,
+  NEGATIVE_TITLE,
+  isLocked,
+  negativeMessage,
+  negativeSiloFields,
+  saveGate,
+} from "@/lib/reportStatus";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { WEATHER_OPTIONS, missingWeatherBands } from "@/lib/weather";
 import { cn, formatNumber } from "@/lib/utils";
 import { WEATHER_BANDS, type ReportData, type ReportStatus } from "@/types";
@@ -95,6 +105,8 @@ export default function CreateReportPage() {
   const [status, setStatus] = useState<ReportStatus>("final");
   const [loading, setLoading] = useState(isEdit);
   const [saving, setSaving] = useState(false);
+  /** Open while asking whether a 0.00 MT closing stock really is an empty silo. */
+  const [confirmEmptySilo, setConfirmEmptySilo] = useState(false);
   const [sourceCreatedBy, setSourceCreatedBy] = useState<{
     id: string;
     name: string;
@@ -112,32 +124,43 @@ export default function CreateReportPage() {
   useEffect(() => {
     if (!id) return;
     setLoading(true);
-    repo.getReport(id).then((r) => {
-      if (!r) {
-        toast({ variant: "destructive", title: "Report not found." });
-        navigate("/reports");
+    repo
+      .getReport(id)
+      .then((r) => {
+        if (!r) {
+          toast({ variant: "destructive", title: "Report not found." });
+          navigate("/reports");
+          setLoading(false);
+          return;
+        }
+        // A finalised report is a record. The UI hides the Edit action, but the
+        // route is still reachable by URL, so refuse it here too rather than
+        // trusting the only guard to be the one that is easy to bypass.
+        if (isLocked(r)) {
+          toast({
+            variant: "destructive",
+            title: "This report is final",
+            description: LOCKED_MESSAGE,
+          });
+          navigate(`/reports/${r.id}`, { replace: true });
+          setLoading(false);
+          return;
+        }
+        setData(r.data);
+        setDate(r.date);
+        setStatus(r.status);
+        setSourceCreatedBy({ id: r.createdBy, name: r.createdByName });
         setLoading(false);
-        return;
-      }
-      // A finalised report is a record. The UI hides the Edit action, but the
-      // route is still reachable by URL, so refuse it here too rather than
-      // trusting the only guard to be the one that is easy to bypass.
-      if (isLocked(r)) {
+      })
+      .catch((e: unknown) => {
         toast({
           variant: "destructive",
-          title: "This report is final",
-          description: LOCKED_MESSAGE,
+          title: "Could not load the report",
+          description: e instanceof Error ? e.message : undefined,
         });
-        navigate(`/reports/${r.id}`, { replace: true });
+        navigate("/reports");
         setLoading(false);
-        return;
-      }
-      setData(r.data);
-      setDate(r.date);
-      setStatus(r.status);
-      setSourceCreatedBy({ id: r.createdBy, name: r.createdByName });
-      setLoading(false);
-    });
+      });
   }, [id, navigate]);
 
   const totals = useMemo(() => computeTotals(data), [data]);
@@ -179,7 +202,11 @@ export default function CreateReportPage() {
       netSlings: { ...d.netSlings, used: { ...d.netSlings.used, [k]: v } },
     }));
 
-  const onSave = async () => {
+  /**
+   * `confirmedEmpty` is passed only by the empty-silo dialog's confirm button.
+   * Every other caller leaves it false, so the question is always asked.
+   */
+  const onSave = async (confirmedEmpty = false) => {
     if (!user) return;
 
     // A finalised report is the plant's record of the day, so the weather has
@@ -196,6 +223,29 @@ export default function CreateReportPage() {
       setStep(sections.findIndex((s) => s.title === "Weather"));
       return;
     }
+
+    // No silo figure can be below zero. A draft may still be saved with one, so
+    // the rest of the day's figures are not lost, but it cannot be finalised
+    // until it is corrected (see negativeSiloFields).
+    const negatives = status === "final" ? negativeSiloFields(data) : [];
+    if (negatives.length > 0) {
+      toast({
+        variant: "destructive",
+        title: NEGATIVE_TITLE,
+        description: negativeMessage(negatives),
+      });
+      setStep(sections.findIndex((s) => s.title === "Silo Balance"));
+      return;
+    }
+
+    // A blank Current Stock saves as 0, and the bin card takes a finalised 0 as
+    // an empty silo. Ask before signing that off. Cancelling writes nothing, so
+    // a draft stays a draft and a new report stays unsaved.
+    if (saveGate(status, data, confirmedEmpty) === "confirm-empty-silo") {
+      setConfirmEmptySilo(true);
+      return;
+    }
+    setConfirmEmptySilo(false);
 
     setSaving(true);
     try {
@@ -658,7 +708,7 @@ export default function CreateReportPage() {
         </Button>
         <Button
           className="h-11 flex-1"
-          onClick={onSave}
+          onClick={() => onSave()}
           disabled={saving}
         >
           {saving ? (
@@ -696,7 +746,7 @@ export default function CreateReportPage() {
             </span>
           </span>
         </div>
-        <Button onClick={onSave} disabled={saving}>
+        <Button onClick={() => onSave()} disabled={saving}>
           {saving ? (
             <Loader2 className="h-4 w-4 animate-spin" />
           ) : (
@@ -705,6 +755,18 @@ export default function CreateReportPage() {
           {isEdit ? "Save Changes" : "Save Report"}
         </Button>
       </div>
+
+      <ConfirmDialog
+        open={confirmEmptySilo}
+        onOpenChange={setConfirmEmptySilo}
+        title={EMPTY_SILO_TITLE}
+        description={EMPTY_SILO_MESSAGE}
+        confirmLabel="Silo is empty — finalise"
+        cancelLabel="Go back"
+        destructive
+        loading={saving}
+        onConfirm={() => onSave(true)}
+      />
     </div>
   );
 }

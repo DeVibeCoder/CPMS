@@ -61,6 +61,12 @@ export interface Repository {
    * instead of silently doubling the stock received.
    */
   saveShipment(input: NewShipment): Promise<Shipment>;
+  /**
+   * Log a shipment for a date that has none. Never replaces: a date that
+   * already has a shipment is refused by the unique constraint. Used by CSV
+   * import, which must not overwrite existing records.
+   */
+  createShipment(input: NewShipment): Promise<Shipment>;
   deleteShipment(id: string): Promise<void>;
 
   // ---- Settings ----

@@ -20,6 +20,7 @@ import type {
 } from "@/types";
 import type { Repository } from "./repository";
 import { DEFAULT_SETTINGS } from "./defaults";
+import { duplicateReportInput } from "@/lib/reportStatus";
 import {
   ADMIN_ENDPOINT,
   SETTINGS_ROW_ID,
@@ -586,14 +587,8 @@ export class SupabaseRepository implements Repository {
   ): Promise<Report> {
     const source = await this.getReport(id);
     if (!source) throw new Error("Report not found.");
-    return this.createReport({
-      date: newDate,
-      status: "draft",
-      data: source.data,
-      createdBy: author.id,
-      createdByName: author.name,
-      updatedByName: author.name,
-    });
+    // A draft copy with New Shipment cleared; see duplicateReportInput.
+    return this.createReport(duplicateReportInput(source, newDate, author));
   }
 
   // ---- Shipments ----
@@ -631,6 +626,32 @@ export class SupabaseRepository implements Repository {
       .select()
       .single<ShipmentRow>();
     if (error) return fail("Could not save the shipment.", error);
+    return toShipment(data);
+  }
+
+  /**
+   * Insert a shipment, refusing a date that already has one (unique `date`).
+   * Unlike `saveShipment` this can never replace an existing record.
+   */
+  async createShipment(input: NewShipment): Promise<Shipment> {
+    const { data, error } = await this.db
+      .from(TABLE_SHIPMENTS)
+      .insert({
+        date: input.date,
+        amount_mt: input.amountMt,
+        note: input.note || null,
+        created_by: input.createdBy || null,
+        created_by_name: input.createdByName,
+      })
+      .select()
+      .single<ShipmentRow>();
+    if (error) {
+      return fail(
+        "Could not save the shipment.",
+        error,
+        "A shipment already exists for that date.",
+      );
+    }
     return toShipment(data);
   }
 

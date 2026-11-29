@@ -5,6 +5,7 @@ import {
   type ReportStatus,
 } from "@/types";
 import { emptyReportData } from "@/lib/calculations";
+import { negativeSiloFields, type SiloFieldKey } from "@/lib/reportStatus";
 import { WEATHER_OPTIONS, weatherLabel } from "@/lib/weather";
 import { readCsv, toCsvFile, toLine } from "@/lib/csv";
 
@@ -27,6 +28,11 @@ interface Column {
   get: (d: ReportData) => number | string;
   /** Write the value into a report being built. */
   set: (d: ReportData, value: string) => void;
+  /**
+   * A number every row must state. A blank or unreadable cell rejects the row
+   * instead of becoming 0, and an explicit 0 is kept as 0.
+   */
+  required?: boolean;
 }
 
 const num = (value: string): number => {
@@ -78,10 +84,13 @@ const COLUMNS: Column[] = [
     set: (d, v) => (d.jumbo.totalCementMt = num(v)),
   },
   // Section 3 — silo
+  // Required: the bin card closes the day on this figure, and 0 means an empty
+  // silo, so a blank cell must not quietly become one.
   {
     header: "Silo Current Stock MT",
     get: (d) => d.silo.currentStock,
     set: (d, v) => (d.silo.currentStock = num(v)),
+    required: true,
   },
   {
     header: "Silo New Shipment MT",
@@ -244,7 +253,17 @@ export interface ParsedRow {
   date: string;
   status: ReportStatus;
   data: ReportData;
+  /** The file line the row came from, for messages about it. */
+  lineNo?: number;
 }
+
+/** CSV column for each silo field, for messages that name the column. */
+const SILO_COLUMN: Record<SiloFieldKey, string> = {
+  currentStock: "Silo Current Stock MT",
+  newShipment: "Silo New Shipment MT",
+  production: "Silo Production MT",
+  sales: "Silo Sales MT",
+};
 
 export interface ParseResult {
   rows: ParsedRow[];
@@ -429,7 +448,9 @@ export function parseReportsCsv(text: string): ParseResult {
 
   const rows: ParsedRow[] = [];
   const errors: string[] = [];
-  const seen = new Set<string>();
+  /** Date → the line it first appeared on. */
+  const seen = new Map<string, number>();
+  const duplicated = new Set<string>();
   let usedNumeric = false;
 
   // Pass two: convert.
@@ -444,17 +465,42 @@ export function parseReportsCsv(text: string): ParseResult {
     const { date } = resolved;
     if (NUMERIC.test(raw)) usedNumeric = true;
 
-    if (seen.has(date)) {
-      errors.push(`Line ${lineNo}: ${date} appears more than once in the file.`);
+    // A date twice in one file is ambiguous: neither row can be assumed to be
+    // the right one, so every row for that date is rejected.
+    const firstLine = seen.get(date);
+    if (firstLine !== undefined) {
+      errors.push(
+        `Line ${lineNo}: ${date} appears more than once in the file (first on line ${firstLine}). No row for this date was imported.`,
+      );
+      duplicated.add(date);
       continue;
     }
-    seen.add(date);
+    seen.set(date, lineNo);
 
     const rawStatus = (cells[statusIdx] ?? "final").trim().toLowerCase();
     if (rawStatus && rawStatus !== "draft" && rawStatus !== "final") {
       errors.push(
         `Line ${lineNo}: status "${rawStatus}" must be either draft or final.`,
       );
+      continue;
+    }
+
+    const problems = COLUMNS.flatMap((col, idx) => {
+      if (!col.required) return [];
+      const at = columnIndex[idx];
+      const value = at === -1 ? "" : decimalise((cells[at] ?? "").trim(), delimiter);
+      if (value === "") {
+        return [
+          `"${col.header}" is blank. Enter the closing stock in MT, or 0 if the silo is empty.`,
+        ];
+      }
+      if (!Number.isFinite(Number(value.replace(/,/g, "")))) {
+        return [`"${col.header}" is "${value}", which is not a number.`];
+      }
+      return [];
+    });
+    if (problems.length > 0) {
+      errors.push(`Line ${lineNo} (${date}): ${problems.join(" ")}`);
       continue;
     }
 
@@ -465,15 +511,34 @@ export function parseReportsCsv(text: string): ParseResult {
       col.set(data, decimalise((cells[at] ?? "").trim(), delimiter));
     });
 
+    // Negative silo figures are rejected on every row, draft or final: an
+    // imported draft has had nobody look at it (see negativeSiloFields).
+    const negatives = negativeSiloFields(data);
+    if (negatives.length > 0) {
+      errors.push(
+        `Line ${lineNo} (${date}): ${negatives
+          .map((n) => `"${SILO_COLUMN[n.key]}" is ${n.value}`)
+          .join(", ")}. Silo figures cannot be below zero.`,
+      );
+      continue;
+    }
+
     rows.push({
       date,
       status: (rawStatus || "final") as ReportStatus,
       data,
+      lineNo,
     });
   }
 
+  for (const date of duplicated) {
+    errors.push(
+      `Line ${seen.get(date)}: ${date} appears more than once in the file. No row for this date was imported.`,
+    );
+  }
+
   return {
-    rows,
+    rows: rows.filter((r) => !duplicated.has(r.date)),
     errors,
     // Only worth reporting when it was actually inferred. A file already in
     // YYYY-MM-DD was not interpreted, so saying so would be noise.

@@ -14,6 +14,7 @@
     "test:admin": "node supabase/test-admin-users.mjs",
     "test:attendance": "node scripts/test-attendance.mjs",
     "test:bincard": "node scripts/test-bincard.mjs",
+    "test:safeguards": "node scripts/test-report-safeguards.mjs",
     "check:classes": "node scripts/check-classes.mjs",
     "test:attendance-db": "node supabase/test-attendance-db.mjs"
   },

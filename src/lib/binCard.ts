@@ -15,7 +15,7 @@ import type { Report, Shipment } from "@/types";
  *
  * A finalised report's Current Stock is the signed-off balance and the figure
  * the Dashboard and the PDF show, so the card closes on it instead of on its own
- * sum. That stock is entered by hand, so it can disagree with the day's
+ * sum, even when it is 0.00 MT. That stock is entered by hand, so it can disagree with the day's
  * movements: the difference is kept on the row as `variance`, where it can be
  * seen and explained, rather than folded into every later balance, where a
  * single gap would keep the card apart from the reports for good.
@@ -72,6 +72,25 @@ export function hasVariance(row: BinCardRow): boolean {
   return Math.abs(row.variance) > VARIANCE_TOLERANCE;
 }
 
+/**
+ * The closing stock a report signed off, or undefined when it holds none.
+ *
+ * Any finite number of zero or more counts, zero included, because an empty
+ * silo is a real balance. Missing, null, non-numeric and negative values count
+ * as no figure, and the card falls back to the day's movements for them.
+ *
+ * Until 29 Nov 2026 the card treated zero as "not entered", because a blank
+ * stock field saves as 0. That case is now caught where it starts: finalising a
+ * report with 0.00 MT asks for confirmation (`needsEmptySiloConfirmation`),
+ * and CSV import rejects a blank stock cell.
+ */
+export function reportedStock(report: Report | undefined): number | undefined {
+  const value: unknown = report?.data.silo?.currentStock;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
 /** A report only moves stock once it has been finalised. */
 export function isFinal(report: Report): boolean {
   return report.status === "final";
@@ -104,8 +123,10 @@ export interface BinCardInput {
  * that was entered on a report before the shipments ledger existed is counted
  * exactly once.
  *
- * A date with a finalised report closes on that report's Current Stock. A report
- * with no stock figure, and a date with only a shipment, close on the sum.
+ * A date with a finalised report closes on that report's Current Stock, and
+ * 0.00 MT is a real closing balance: a silo can be empty. A report with no
+ * usable stock figure (see `reportedStock`), and a date with only a shipment,
+ * close on the sum.
  */
 export function buildBinCard({
   reports,
@@ -142,8 +163,9 @@ export function buildBinCard({
     const production = round2(report?.data.silo?.production ?? 0);
     const opening = carried;
     const expected = round2(opening + newShipment - production);
-    const reported = report?.data.silo?.currentStock ?? 0;
-    const currentBalance = reported > 0 ? round2(reported) : expected;
+    const reported = reportedStock(report);
+    const currentBalance =
+      reported === undefined ? expected : round2(reported);
 
     rows.push({
       date,
