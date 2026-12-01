@@ -67,14 +67,17 @@ function Cell({
   bold,
   fill,
   className = "",
+  colSpan,
 }: {
   children: React.ReactNode;
   bold?: boolean;
   fill?: string;
   className?: string;
+  colSpan?: number;
 }) {
   return (
     <td
+      colSpan={colSpan}
       className={`border px-2 py-1 text-[12px] ${bold ? "font-semibold" : ""} ${className}`}
       style={{ borderColor: C.border, backgroundColor: fill }}
     >
@@ -356,6 +359,39 @@ export function ReportDocument({ report }: { report: Report }) {
                   <span className="block min-h-[34px]">{d.notes.trim()}</span>
                 </Cell>
               </tr>
+            </tbody>
+          </DocTable>
+        </div>
+      ) : null}
+
+      {/* Set on one report only (see ReportAppendix); absent everywhere else. */}
+      {d.appendix ? (
+        <div className="mt-3">
+          <DocTable>
+            <thead>
+              <TitleBar span={2}>{d.appendix.title}</TitleBar>
+              <ColumnHeaders
+                color={C.slate}
+                cols={[
+                  { label: "Description", width: "60%" },
+                  { label: "Quantity", width: "40%" },
+                ]}
+              />
+            </thead>
+            <tbody>
+              {d.appendix.rows.map((row, i) => (
+                <tr key={i}>
+                  <Cell>{row.label}</Cell>
+                  <Cell bold>{row.value}</Cell>
+                </tr>
+              ))}
+              {(d.appendix.notes ?? []).map((note, i) => (
+                <tr key={`note-${i}`}>
+                  <Cell colSpan={2} fill={C.cream}>
+                    {note}
+                  </Cell>
+                </tr>
+              ))}
             </tbody>
           </DocTable>
         </div>

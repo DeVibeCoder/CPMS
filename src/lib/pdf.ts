@@ -37,13 +37,15 @@ interface Col {
 }
 
 /** A body cell; string for plain, object for styled (bold / fill). */
-type Cell = string | { content: string; bold?: boolean };
+type Cell = string | { content: string; bold?: boolean; colSpan?: number };
 
-function bodyCell(c: Cell): string | { content: string; styles: Partial<Styles> } {
+function bodyCell(
+  c: Cell,
+): string | { content: string; styles: Partial<Styles>; colSpan?: number } {
   if (typeof c === "string") return c;
   const styles: Partial<Styles> = {};
   if (c.bold) styles.fontStyle = "bold";
-  return { content: c.content, styles };
+  return { content: c.content, styles, colSpan: c.colSpan };
 }
 
 interface TableOpts {
@@ -371,6 +373,31 @@ export function generateReportPdf(report: Report): jsPDF {
         columns: [{ header: "", width: contentW }],
         rows: [[d.notes.trim()]],
         minBodyHeight: 34,
+      }) + GAP;
+  }
+
+  // Set on one report only (see ReportAppendix); absent everywhere else.
+  if (d.appendix) {
+    const rows = d.appendix.rows;
+    cursorY =
+      drawTable({
+        doc,
+        startY: cursorY,
+        x: MARGIN,
+        width: contentW,
+        title: d.appendix.title,
+        subColor: SLATE,
+        columns: [
+          { header: "Description", width: contentW * 0.6 },
+          { header: "Quantity", width: contentW * 0.4 },
+        ],
+        rows: [
+          ...rows.map((r): Cell[] => [r.label, { content: r.value, bold: true }]),
+          ...(d.appendix.notes ?? []).map((note): Cell[] => [
+            { content: note, colSpan: 2 },
+          ]),
+        ],
+        rowFill: (i) => (i >= rows.length ? CREAM : undefined),
       }) + GAP;
   }
 

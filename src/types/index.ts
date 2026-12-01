@@ -149,6 +149,22 @@ export interface ReportData {
   weather?: Weather;
   /** Free text printed under the tables as "Remarks". */
   notes?: string;
+  /** A titled table printed at the foot of one report. See `ReportAppendix`. */
+  appendix?: ReportAppendix;
+}
+
+/**
+ * A one-off statement printed as a table at the bottom of a single report, such
+ * as the cargo and loss summary on 25 Nov 2026. It has no form field: it is set
+ * on that report's record, so its figures live with the record, not in this
+ * public source. Values are text and print exactly as written. It never feeds a
+ * calculation.
+ */
+export interface ReportAppendix {
+  title: string;
+  rows: { label: string; value: string }[];
+  /** Full-width lines under the table, such as a worked calculation. */
+  notes?: string[];
 }
 
 export interface Report {
